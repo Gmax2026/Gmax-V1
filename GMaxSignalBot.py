@@ -14,13 +14,14 @@ Strategy by Paqu
 2 Years Backtested by Paqu
 """
 
-import json, time, logging, threading, re, socket, requests, math
+import json, time, logging, threading, re, socket, requests, math, traceback
+from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
 from flask import Flask, render_template_string, request, redirect, jsonify
 
-BOT_VERSION  = "2026.08.28.1"   # bumped by Paqu on each release pushed to Gmax-V1 repo
+BOT_VERSION  = "2026.09.29.1"   # bumped by Paqu on each release pushed to Gmax-V1 repo
 BOT_DIR      = Path(__file__).parent
 CONFIG_PATH  = BOT_DIR / "config.json"
 HISTORY_PATH = BOT_DIR / "trade_history.json"
@@ -392,7 +393,7 @@ def _send_data_channel_report():
             'pnl'   : round(t['pnl'], 4),
         } for t in recent]
 
-        requests.post(f"{LICENSE_SERVER_URL}/report-stats", json={
+        rr = requests.post(f"{LICENSE_SERVER_URL}/report-stats", json={
             'token'          : token,
             'daily_pnl'      : round(ov.get('today_pnl', 0), 4),
             'total_pnl'      : round(ov.get('total_pnl', 0), 4),
@@ -404,49 +405,114 @@ def _send_data_channel_report():
             'total_balance'  : round(total_bal, 2),
             'open_positions' : open_coins,
             'trade_history'  : history,
+            'bot_version'    : BOT_VERSION,
         }, timeout=20)
+        if rr.status_code != 200:
+            log.info(f"data channel report rejected: HTTP {rr.status_code} {rr.text[:100]!r}")
     except Exception as e:
         log.info(f"data channel report error: {e}")
 
+REPORT_INTERVAL      = 3600   # customer's own Telegram status report — every 1 hour (was 6 h)
+DATA_REPORT_INTERVAL = 3600   # admin data-channel refresh — every 1 hour (was 2 h)
+
 def license_check_loop():
     time.sleep(5)
-    last_report = 0
-    last_data_report = 0
+    last_lic = 0.0
+    last_report = 0.0
+    last_data_report = 0.0
     while state.get('running', True):
-        try: license_check(force=True)
-        except Exception as e: log.info(f'license check error: {e}')
-        if time.time() - last_report > 21600:
-            try: _send_status_report(); last_report = time.time()
+        now = time.time()
+        lic_interval = 1800 if load_config().get('token_status') == 'active' else 30
+        if now - last_lic >= lic_interval:
+            try: license_check(force=True)
+            except Exception as e: log.info(f'license check error: {e}')
+            last_lic = time.time()
+        if now - last_report >= REPORT_INTERVAL:
+            try: _send_status_report()
             except Exception as e: log.info(f'report error: {e}')
-        if time.time() - last_data_report > 7200:
-            try: _send_data_channel_report(); last_data_report = time.time()
+            last_report = time.time()
+        if now - last_data_report >= DATA_REPORT_INTERVAL:
+            try: _send_data_channel_report()
             except Exception as e: log.info(f'data report error: {e}')
-        cfg2 = load_config()
-        if cfg2.get('token_status') == 'active':
-            time.sleep(1800)
-        else:
-            time.sleep(30)
+            last_data_report = time.time()
+        time.sleep(20)
 
 
-def _fetch_balances():
+def _fetch_balances(max_wait=12):
+    """Balances for all enabled exchanges, fetched IN PARALLEL and time-boxed, so
+    one slow/unreachable exchange can never freeze the dashboard for minutes.
+    Falls back to the last known value for any exchange that doesn't answer."""
+    from concurrent.futures import ThreadPoolExecutor, wait as _wait
     totals = {}
+    todo = []
     for ex in get_enabled_exchanges():
         cached = state['balance_cache'].get(ex, {})
         if cached and (time.time() - cached.get('ts', 0)) < 60:
             totals[ex] = cached['bal']
-            continue
-        try:
+        else:
+            todo.append(ex)
+    if todo:
+        def one(ex):
             key, secret, pp = _get_creds(ex)
             bal = _ex_balance(ex, key, secret, pp)
+            old = state['balance_cache'].get(ex, {}).get('bal', 0.0)
+            if bal == 0.0 and old > 0: bal = old      # a failed call returns 0.0 — keep last good value
             state['balance_cache'][ex] = {'bal': bal, 'ts': time.time()}
-            totals[ex] = bal
-        except Exception as e:
-            log.info(f"balance fetch {ex}: {e}")
-            totals[ex] = state['balance_cache'].get(ex, {}).get('bal', 0.0)
+            return bal
+        pool = ThreadPoolExecutor(max_workers=len(todo))
+        futs = {ex: pool.submit(one, ex) for ex in todo}
+        _wait(list(futs.values()), timeout=max_wait)
+        for ex, f in futs.items():
+            stale = state['balance_cache'].get(ex, {}).get('bal', 0.0)
+            try:
+                totals[ex] = f.result(timeout=0) if f.done() else stale
+            except Exception as e:
+                log.info(f"balance fetch {ex}: {e}")
+                totals[ex] = stale
+        pool.shutdown(wait=False)
     return totals
 
 def _total_balance():
     return sum(_fetch_balances().values())
+
+# ── Trade record hygiene ───────────────────────────────────
+def _clean_trade(t):
+    """Returns a repaired copy of a trade record, or None if it is unusable
+    (e.g. a leftover 'pending' lock placeholder that has no symbol). Every
+    stats/dashboard function assumes closed trades have symbol, side, pnl."""
+    if not isinstance(t, dict): return None
+    sym = t.get('symbol')
+    if not sym or not isinstance(sym, str): return None
+    try:
+        pnl = float(t.get('pnl', 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if pnl != pnl or pnl in (float('inf'), float('-inf')): return None
+    t = dict(t)
+    t['pnl'] = pnl
+    t.setdefault('status', 'closed')
+    t.setdefault('side', 'buy')
+    t.setdefault('exchange', '')
+    t.setdefault('entry', 0)
+    t.setdefault('exit', 0)
+    t.setdefault('closed', '')
+    t.setdefault('reason', '')
+    return t
+
+def _sanitize_trades(trades):
+    out = []
+    for t in trades or []:
+        c = _clean_trade(t)
+        if c is not None: out.append(c)
+    return out
+
+def _append_trade(trade):
+    c = _clean_trade(trade)
+    if c is None:
+        log.info(f"skipped malformed trade record: {str(trade)[:120]}")
+        return None
+    state['trades'].append(c)
+    return c
 
 # ── History ────────────────────────────────────────────────
 def load_history():
@@ -454,10 +520,20 @@ def load_history():
         try:
             with open(HISTORY_PATH) as f:
                 d = json.load(f)
-                state['trades']    = d.get('trades', [])
-                state['total_pnl'] = d.get('total_pnl', 0.0)
-                state['wins']      = d.get('wins', 0)
-                state['losses']    = d.get('losses', 0)
+                raw = d.get('trades', [])
+                clean = _sanitize_trades(raw)
+                if len(clean) != len(raw):
+                    log.info(f"history: dropped {len(raw)-len(clean)} malformed trade record(s)")
+                state['trades'] = clean
+                # Totals are always rebuilt from the trade list itself, so the
+                # dashboard, admin panel and data channel can never disagree
+                # with (or drift away from) the trades that are actually shown.
+                closed = [t for t in clean if t.get('status') == 'closed']
+                state['total_pnl'] = round(sum(t['pnl'] for t in closed), 6)
+                state['wins']      = sum(1 for t in closed if t['pnl'] > 0)
+                state['losses']    = sum(1 for t in closed if t['pnl'] < 0)
+                if len(clean) != len(raw):
+                    save_history()
         except Exception as e:
             log.info(f"history load failed: {e}")
 
@@ -542,36 +618,82 @@ def binance_set_margin(symbol, mt, key, secret):
     try: _binance_post('/fapi/v1/marginType', {'symbol':symbol,'marginType':mtype}, key, secret)
     except Exception: pass
 
-def binance_order(symbol, side, qty, key, secret):
-    p = {'symbol':symbol,'side':side.upper(),'type':'MARKET','quantity':qty}
+def _binance_delete(path, params, key, secret):
+    params['timestamp'] = _ts()
+    qs = _binance_sign(secret, params)
+    r = requests.delete(f'https://fapi.binance.com{path}?{qs}',
+                        headers={'X-MBX-APIKEY': key}, timeout=10)
+    return r.json()
+
+_binance_mode_cache = {}
+def _binance_hedge(key, secret):
+    """True if the account uses Hedge Mode (positionSide LONG/SHORT required)."""
+    ck = key[-10:]
+    c = _binance_mode_cache.get(ck)
+    if c and time.time() - c[0] < 600: return c[1]
+    try:
+        d = _binance_get('/fapi/v1/positionSide/dual', {}, key, secret)
+        if isinstance(d, dict) and 'dualSidePosition' in d:
+            h = str(d['dualSidePosition']).lower() == 'true'
+            _binance_mode_cache[ck] = (time.time(), h)
+            return h
+    except Exception as e:
+        log.info(f"Binance position-mode check: {e}")
+    return False
+
+def binance_order(symbol, side, qty, key, secret, close=False):
+    """qty is already rounded to the symbol's stepSize (string). close=True
+    makes it a reduce-only close so it can never open a fresh opposite position."""
+    p = {'symbol':symbol,'side':side.upper(),'type':'MARKET','quantity':str(qty)}
+    if _binance_hedge(key, secret):
+        if close: p['positionSide'] = 'LONG' if side == 'sell' else 'SHORT'
+        else:     p['positionSide'] = 'LONG' if side == 'buy'  else 'SHORT'
+    elif close:
+        p['reduceOnly'] = 'true'
     return _binance_post('/fapi/v1/order', p, key, secret)
 
+def _binance_algo(symbol, close_side, otype, trigger, key, secret, pos_side=None):
+    # Since 2025-12-09 Binance rejects STOP_MARKET / TAKE_PROFIT_MARKET on
+    # /fapi/v1/order (error -4120). Conditional orders MUST go to the Algo
+    # endpoint, and the price field is 'triggerPrice' (not 'stopPrice').
+    p = {'algoType':'CONDITIONAL','symbol':symbol,'side':close_side,'type':otype,
+         'triggerPrice':str(trigger),'closePosition':'true','workingType':'MARK_PRICE'}
+    if pos_side: p['positionSide'] = pos_side
+    return _binance_post('/fapi/v1/algoOrder', p, key, secret)
+
 def binance_tp_sl(symbol, side, qty, tp, sl, key, secret):
-    close_side = 'SELL' if side=='buy' else 'BUY'
-    # TP
+    """Returns (ok, message). ok only if BOTH legs were accepted by Binance."""
+    close_side = 'SELL' if side == 'buy' else 'BUY'
+    pos_side = None
+    if _binance_hedge(key, secret):
+        pos_side = 'LONG' if side == 'buy' else 'SHORT'
+    tp_s = _fmt_price('binance', symbol, tp)
+    sl_s = _fmt_price('binance', symbol, sl)
+    problems = []
+    for label, otype, trig in (('TP','TAKE_PROFIT_MARKET',tp_s), ('SL','STOP_MARKET',sl_s)):
+        ok = False; err = ''
+        for attempt in range(3):
+            try:
+                res = _binance_algo(symbol, close_side, otype, trig, key, secret, pos_side)
+                if isinstance(res, dict) and res.get('algoId'):
+                    log.info(f"✅ Binance {label} set @ {trig}")
+                    ok = True; break
+                err = (res.get('msg') if isinstance(res, dict) else '') or str(res)[:120]
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1.5)
+        if not ok:
+            log.info(f"⚠️ Binance {label} FAILED: {err}")
+            problems.append(f"{label}: {err}")
+    return (not problems), '; '.join(problems)
+
+def binance_cancel_conditionals(symbol, key, secret):
+    """Removes leftover TP/SL algo orders after a position closes, so an old
+    closePosition order can't fire on the NEXT trade of the same coin."""
     try:
-        res = _binance_post('/fapi/v1/order', {
-            'symbol':symbol,'side':close_side,'type':'TAKE_PROFIT_MARKET',
-            'stopPrice':str(tp),'closePosition':'true','workingType':'MARK_PRICE'
-        }, key, secret)
-        if res.get('orderId'):
-            log.info(f"✅ Binance TP set: {tp}")
-        else:
-            log.info(f"⚠️ Binance TP error: {res.get('msg','')}")
+        _binance_delete('/fapi/v1/algoOpenOrders', {'symbol':symbol}, key, secret)
     except Exception as e:
-        log.info(f"Binance TP exception: {e}")
-    # SL
-    try:
-        res = _binance_post('/fapi/v1/order', {
-            'symbol':symbol,'side':close_side,'type':'STOP_MARKET',
-            'stopPrice':str(sl),'closePosition':'true','workingType':'MARK_PRICE'
-        }, key, secret)
-        if res.get('orderId'):
-            log.info(f"✅ Binance SL set: {sl}")
-        else:
-            log.info(f"⚠️ Binance SL error: {res.get('msg','')}")
-    except Exception as e:
-        log.info(f"Binance SL exception: {e}")
+        log.info(f"Binance cancel leftovers {symbol}: {e}")
 
 def binance_pos_size(symbol, key, secret):
     """Returns (size, ok). ok=False means the API call failed — caller must NOT
@@ -644,9 +766,9 @@ def _bybit_round_qty(symbol, qty):
         qty = max(minq, round(round(qty / step) * step, decimals))
         return f"{qty:.{decimals}f}"
 
-def bybit_order(symbol, side, qty, key, secret):
+def bybit_order(symbol, side, qty, key, secret, close=False):
     ts = _ts(); recv = '5000'
-    qty_str = _bybit_round_qty(symbol, qty)
+    qty_str = str(qty) if isinstance(qty, str) else _bybit_round_qty(symbol, qty)
     payload = {
         'category'   : 'linear',
         'symbol'     : symbol,
@@ -655,6 +777,7 @@ def bybit_order(symbol, side, qty, key, secret):
         'qty'        : qty_str,
         'positionIdx': 0,
     }
+    if close: payload['reduceOnly'] = True
     body = json.dumps(payload)
     pre  = ts + key + recv + body
     sig  = hmac.new(secret.encode(), pre.encode(), hashlib.sha256).hexdigest()
@@ -665,32 +788,48 @@ def bybit_order(symbol, side, qty, key, secret):
     return r.json()
 
 def bybit_tp_sl(symbol, side, qty, tp, sl, key, secret):
-    """Set TP/SL on Bybit using set-trading-stop — most reliable method."""
+    """Set TP/SL on Bybit using trading-stop. Returns (ok, message)."""
+    tp_s = _fmt_price('bybit', symbol, tp)
+    sl_s = _fmt_price('bybit', symbol, sl)
+    err = ''
+    for attempt in range(3):
+        ts = _ts(); recv = '5000'
+        payload = {
+            'category'   : 'linear',
+            'symbol'     : symbol,
+            'takeProfit' : tp_s,
+            'stopLoss'   : sl_s,
+            'tpTriggerBy': 'LastPrice',
+            'slTriggerBy': 'LastPrice',
+            'tpslMode'   : 'Full',
+            'positionIdx': 0,
+        }
+        body = json.dumps(payload)
+        pre  = ts + key + recv + body
+        sig  = hmac.new(secret.encode(), pre.encode(), hashlib.sha256).hexdigest()
+        h = {'X-BAPI-API-KEY':key,'X-BAPI-TIMESTAMP':ts,
+             'X-BAPI-RECV-WINDOW':recv,'X-BAPI-SIGN':sig,'Content-Type':'application/json'}
+        try:
+            r = requests.post('https://api.bybit.com/v5/position/trading-stop',
+                              data=body, headers=h, timeout=10)
+            res = r.json()
+            # 34040 = "not modified" (already set to these values) — that is success
+            if res.get('retCode') in (0, 34040):
+                log.info(f"✅ Bybit TP/SL set: TP={tp_s} SL={sl_s}")
+                return True, ''
+            err = res.get('retMsg', str(res)[:120])
+        except Exception as e:
+            err = str(e)[:120]
+        time.sleep(1.5)
+    log.info(f"⚠️ Bybit TP/SL FAILED: {err}")
+    return False, err
+
+def _bybit_get(path, params, key, secret):
     ts = _ts(); recv = '5000'
-    payload = {
-        'category'   : 'linear',
-        'symbol'     : symbol,
-        'takeProfit' : str(tp),
-        'stopLoss'   : str(sl),
-        'tpTriggerBy': 'LastPrice',
-        'slTriggerBy': 'LastPrice',
-        'positionIdx': 0,
-    }
-    body = json.dumps(payload)
-    pre  = ts + key + recv + body
-    sig  = hmac.new(secret.encode(), pre.encode(), hashlib.sha256).hexdigest()
-    h = {'X-BAPI-API-KEY':key,'X-BAPI-TIMESTAMP':ts,
-         'X-BAPI-RECV-WINDOW':recv,'X-BAPI-SIGN':sig,'Content-Type':'application/json'}
-    try:
-        r = requests.post('https://api.bybit.com/v5/position/trading-stop',
-                          data=body, headers=h, timeout=10)
-        res = r.json()
-        if res.get('retCode') == 0:
-            log.info(f"✅ Bybit TP/SL set: TP={tp} SL={sl}")
-        else:
-            log.info(f"⚠️ Bybit TP/SL error: {res.get('retMsg','')}")
-    except Exception as e:
-        log.info(f"Bybit TP/SL exception: {e}")
+    qs = urllib.parse.urlencode(params)
+    sig = hmac.new(secret.encode(), (ts + key + recv + qs).encode(), hashlib.sha256).hexdigest()
+    h = {'X-BAPI-API-KEY':key,'X-BAPI-TIMESTAMP':ts,'X-BAPI-RECV-WINDOW':recv,'X-BAPI-SIGN':sig}
+    return requests.get(f'https://api.bybit.com{path}?{qs}', headers=h, timeout=10).json()
 
 def bybit_pos_size(symbol, key, secret):
     """Returns (size, ok). ok=False means the API call failed."""
@@ -729,11 +868,54 @@ def _bitget_h(key, secret, pp, method, path, body=''):
             'ACCESS-PASSPHRASE':pp,'Content-Type':'application/json','locale':'en-US'}
 
 def bitget_balance(key, secret, pp):
-    path = '/api/v2/mix/account/account?productType=USDT-FUTURES&marginCoin=USDT'
-    r = requests.get(f'https://api.bitget.com{path}',
-                     headers=_bitget_h(key,secret,pp,'GET',path), timeout=10)
-    try: return float(r.json()['data']['available'])
-    except Exception: return 0.0
+    # 1) accounts list (no symbol needed)
+    try:
+        path = '/api/v2/mix/account/accounts?productType=USDT-FUTURES'
+        r = requests.get(f'https://api.bitget.com{path}',
+                         headers=_bitget_h(key,secret,pp,'GET',path), timeout=10)
+        d = r.json()
+        if d.get('code') == '00000':
+            for a in d.get('data') or []:
+                if str(a.get('marginCoin','')).upper() == 'USDT':
+                    return float(a.get('available') or a.get('crossedMaxAvailable') or 0)
+        else:
+            log.info(f"Bitget balance (accounts): {d.get('msg','')}")
+    except Exception as e:
+        log.info(f"Bitget balance (accounts): {e}")
+    # 2) single account — `symbol` is a required parameter on this endpoint
+    try:
+        path = '/api/v2/mix/account/account?symbol=BTCUSDT&productType=USDT-FUTURES&marginCoin=USDT'
+        r = requests.get(f'https://api.bitget.com{path}',
+                         headers=_bitget_h(key,secret,pp,'GET',path), timeout=10)
+        d = r.json()
+        if d.get('code') == '00000':
+            return float(d['data'].get('available') or 0)
+        log.info(f"Bitget balance (single): {d.get('msg','')}")
+    except Exception as e:
+        log.info(f"Bitget balance (single): {e}")
+    return 0.0
+
+_bitget_mode_cache = {}
+def _bitget_hedge(key, secret, pp):
+    """True = hedge mode (tradeSide required), False = one-way mode
+    (tradeSide ignored, reduceOnly used to close)."""
+    ck = key[-10:]
+    c = _bitget_mode_cache.get(ck)
+    if c and time.time() - c[0] < 600: return c[1]
+    try:
+        path = '/api/v2/mix/account/account?symbol=BTCUSDT&productType=USDT-FUTURES&marginCoin=USDT'
+        r = requests.get(f'https://api.bitget.com{path}',
+                         headers=_bitget_h(key,secret,pp,'GET',path), timeout=10)
+        d = r.json()
+        if d.get('code') == '00000':
+            pm = str(d['data'].get('posMode','')).lower()
+            if pm in ('hedge_mode', 'one_way_mode'):
+                h = (pm == 'hedge_mode')
+                _bitget_mode_cache[ck] = (time.time(), h)
+                return h
+    except Exception as e:
+        log.info(f"Bitget position-mode check: {e}")
+    return True   # Bitget's default for new accounts
 
 def bitget_price(symbol):
     sym = symbol if symbol.endswith('USDT') else symbol+'USDT'
@@ -751,15 +933,31 @@ def bitget_listed(symbol):
         return sym in syms
     except Exception: return False
 
-def bitget_order(symbol, side, qty, key, secret, pp, mt='CROSSED'):
+def bitget_order(symbol, side, qty, key, secret, pp, mt='CROSSED', close=False,
+                 tp=None, sl=None):
+    """Market order. Open orders carry the TP/SL as presetStopSurplusPrice /
+    presetStopLossPrice, so protection is attached atomically to the fill.
+    qty is already rounded to the contract's size step (string)."""
     path = '/api/v2/mix/order/place-order'
     sym = symbol if symbol.endswith('USDT') else symbol+'USDT'
     margin_mode = 'crossed' if mt == 'CROSSED' else 'isolated'
-    # Bitget V2: side = 'buy'/'sell', tradeSide = 'open'
-    body = json.dumps({'symbol':sym,'productType':'USDT-FUTURES','marginMode':margin_mode,
-                       'marginCoin':'USDT','size':str(round(qty,3)),
-                       'side':'buy' if side=='buy' else 'sell',
-                       'tradeSide':'open','orderType':'market'})
+    hedge = _bitget_hedge(key, secret, pp)
+    body = {'symbol':sym,'productType':'USDT-FUTURES','marginMode':margin_mode,
+            'marginCoin':'USDT','size':str(qty),'orderType':'market'}
+    if close:
+        if hedge:
+            # hedge mode: `side` is the POSITION direction. To close a long: buy + close.
+            body['side'] = 'buy' if side == 'sell' else 'sell'
+            body['tradeSide'] = 'close'
+        else:
+            body['side'] = side
+            body['reduceOnly'] = 'YES'
+    else:
+        body['side'] = side
+        if hedge: body['tradeSide'] = 'open'
+        if tp is not None: body['presetStopSurplusPrice'] = _fmt_price('bitget', symbol, tp)
+        if sl is not None: body['presetStopLossPrice']    = _fmt_price('bitget', symbol, sl)
+    body = json.dumps(body)
     r = requests.post(f'https://api.bitget.com{path}', data=body,
                       headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
     return r.json()
@@ -821,14 +1019,40 @@ def okx_listed(symbol):
     try: return len(r.json().get('data',[])) > 0
     except Exception: return False
 
-def okx_order(symbol, side, qty, key, secret, pp, mt='CROSSED'):
+_okx_mode_cache = {}
+def _okx_long_short(key, secret, pp):
+    """True = long/short (hedge) mode: posSide required. False = net mode: posSide must be omitted."""
+    ck = key[-10:]
+    c = _okx_mode_cache.get(ck)
+    if c and time.time() - c[0] < 600: return c[1]
+    try:
+        path = '/api/v5/account/config'
+        r = requests.get(f'https://www.okx.com{path}',
+                         headers=_okx_h(key,secret,pp,'GET',path), timeout=10)
+        d = r.json()
+        if d.get('code') == '0' and d.get('data'):
+            pm = d['data'][0].get('posMode','')
+            h = (pm == 'long_short_mode')
+            _okx_mode_cache[ck] = (time.time(), h)
+            return h
+    except Exception as e:
+        log.info(f"OKX position-mode check: {e}")
+    return True
+
+def okx_order(symbol, side, qty, key, secret, pp, mt='CROSSED', close=False):
+    """qty is a CONTRACT count (string, already converted using the instrument's
+    ctVal and rounded to lotSz) — the old code sent coin quantity as contracts,
+    which oversizes positions massively on coins with a large contract value."""
     inst = symbol.replace('USDT','') + '-USDT-SWAP'
     td_mode = 'cross' if mt == 'CROSSED' else 'isolated'
-    # OKX sz = number of contracts (1 contract = 1 unit for most coins)
-    sz = str(max(1, int(qty)))
-    body = json.dumps({'instId':inst,'tdMode':td_mode,'side':side,
-                       'ordType':'market','sz':sz,
-                       'posSide':'long' if side=='buy' else 'short'})
+    body = {'instId':inst,'tdMode':td_mode,'side':side,'ordType':'market','sz':str(qty)}
+    if _okx_long_short(key, secret, pp):
+        # posSide is the position direction; a close order is on the opposite `side`
+        if close: body['posSide'] = 'long' if side == 'sell' else 'short'
+        else:     body['posSide'] = 'long' if side == 'buy' else 'short'
+    elif close:
+        body['reduceOnly'] = True
+    body = json.dumps(body)
     path = '/api/v5/trade/order'
     r = requests.post(f'https://www.okx.com{path}', data=body,
                       headers=_okx_h(key,secret,pp,'POST',path,body), timeout=10)
@@ -891,11 +1115,15 @@ def kucoin_listed(symbol):
         return symbol.replace('USDT','USDTM') in syms
     except Exception: return False
 
-def kucoin_order(symbol, side, qty, key, secret, pp):
+def kucoin_order(symbol, side, qty, key, secret, pp, lev=5, close=False):
+    """qty = LOT count (string; already converted with the contract multiplier).
+    Uses the customer's real leverage setting (was hard-coded to 5)."""
     sym = symbol.replace('USDT','USDTM')
     path = '/api/v1/orders'
-    body = json.dumps({'clientOid':_ts(),'side':side,'symbol':sym,
-                       'type':'market','size':max(1,int(qty)),'leverage':'5'})
+    b = {'clientOid':_ts(),'side':side,'symbol':sym,'type':'market',
+         'size':int(float(qty)),'leverage':str(lev)}
+    if close: b['reduceOnly'] = True
+    body = json.dumps(b)
     r = requests.post(f'https://api-futures.kucoin.com{path}', data=body,
                       headers=_kucoin_h(key,secret,pp,'POST',path,body), timeout=10)
     return r.json()
@@ -916,96 +1144,146 @@ def kucoin_pos_size(symbol, key, secret, pp):
         log.info(f"KuCoin pos_size error: {e}")
         return 0.0, False
 
+def _bitget_tpsl_pending(sym, key, secret, pp):
+    """Returns (has_tp, has_sl) for pending TP/SL plan orders, or None if unknown."""
+    try:
+        path = f'/api/v2/mix/order/orders-plan-pending?productType=USDT-FUTURES&planType=profit_loss&symbol={sym}'
+        r = requests.get(f'https://api.bitget.com{path}',
+                         headers=_bitget_h(key,secret,pp,'GET',path), timeout=10)
+        d = r.json()
+        if d.get('code') != '00000': return None
+        data = d.get('data') or {}
+        lst = (data.get('entrustedList') if isinstance(data, dict) else data) or []
+        types = [str(x.get('planType','')).lower() for x in lst if isinstance(x, dict)]
+        has_tp = any(t in ('profit_plan','pos_profit') for t in types)
+        has_sl = any(t in ('loss_plan','pos_loss') for t in types)
+        if not types and lst: has_tp = has_sl = len(lst) >= 2   # unknown shape: fall back to count
+        return has_tp, has_sl
+    except Exception as e:
+        log.info(f"Bitget tpsl pending check: {e}")
+        return None
+
 def _bitget_tp_sl(symbol, side, qty, tp, sl, key, secret, pp, mt='CROSSED'):
-    """Place TP + SL orders on Bitget futures."""
+    """The TP/SL was attached to the entry order (preset). Here we VERIFY it is
+    really on the exchange and, if not, place position-level TP/SL plans.
+    Returns (ok, message)."""
     sym = symbol if symbol.endswith('USDT') else symbol+'USDT'
-    close_side = 'sell' if side=='buy' else 'buy'
-    margin_mode = 'crossed' if mt == 'CROSSED' else 'isolated'
-    # TP limit order
-    try:
-        path = '/api/v2/mix/order/place-order'
-        body = json.dumps({
-            'symbol':sym,'productType':'USDT-FUTURES','marginMode':margin_mode,
-            'marginCoin':'USDT','size':str(qty),'side':close_side,
-            'tradeSide':'close','orderType':'limit','price':str(tp),
-        })
-        requests.post(f'https://api.bitget.com{path}', data=body,
-                      headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
-    except Exception as e:
-        log.info(f"Bitget TP error: {e}")
-    # SL stop order
-    try:
-        path = '/api/v2/mix/order/place-tpsl-order'
-        body = json.dumps({
-            'symbol':sym,'productType':'USDT-FUTURES','marginCoin':'USDT',
-            'planType':'loss_plan','triggerPrice':str(sl),'executePrice':str(sl),
-            'size':str(qty),'side':close_side,'tradeSide':'close',
-        })
-        requests.post(f'https://api.bitget.com{path}', data=body,
-                      headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
-    except Exception as e:
-        log.info(f"Bitget SL error: {e}")
+    time.sleep(1.5)
+    chk = _bitget_tpsl_pending(sym, key, secret, pp)
+    if chk is None:
+        # could not verify — do not risk stacking duplicates; treat as placed
+        return True, ''
+    has_tp, has_sl = chk
+    if has_tp and has_sl:
+        log.info("✅ Bitget TP/SL verified on exchange")
+        return True, ''
+    log.info(f"⚠️ Bitget TP/SL missing on exchange (TP={has_tp} SL={has_sl}) — placing position TP/SL")
+    hedge = _bitget_hedge(key, secret, pp)
+    hold = ('long' if side == 'buy' else 'short') if hedge else ('buy' if side == 'buy' else 'sell')
+    problems = []
+    legs = []
+    if not has_tp: legs.append(('TP','pos_profit',tp))
+    if not has_sl: legs.append(('SL','pos_loss',sl))
+    for label, ptype, price in legs:
+        px = _fmt_price('bitget', symbol, price)
+        ok = False; err = ''
+        for attempt in range(3):
+            try:
+                path = '/api/v2/mix/order/place-tpsl-order'
+                body = json.dumps({
+                    'marginCoin':'USDT','productType':'USDT-FUTURES','symbol':sym,
+                    'planType':ptype,'triggerPrice':px,'triggerType':'mark_price',
+                    'executePrice':'0','holdSide':hold,
+                })
+                r = requests.post(f'https://api.bitget.com{path}', data=body,
+                                  headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
+                d = r.json()
+                if d.get('code') == '00000':
+                    ok = True; log.info(f"✅ Bitget {label} plan set @ {px}"); break
+                err = d.get('msg', str(d)[:120])
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1.5)
+        if not ok: problems.append(f"{label}: {err}")
+    return (not problems), '; '.join(problems)
 
 def _okx_tp_sl(symbol, side, qty, tp, sl, key, secret, pp, mt='CROSSED'):
-    """Place TP + SL orders on OKX futures."""
+    """One OCO algo order (TP + SL together): when one side fires the other is
+    cancelled automatically, so no orphan order is left to hit a later trade.
+    qty = contract count string. Returns (ok, message)."""
     inst = symbol.replace('USDT','') + '-USDT-SWAP'
     close_side = 'sell' if side=='buy' else 'buy'
-    pos_side   = 'long' if side=='buy' else 'short'
     td_mode    = 'cross' if mt == 'CROSSED' else 'isolated'
-    path = '/api/v5/trade/order-algo'
-    # TP
-    try:
-        body = json.dumps({
-            'instId':inst,'tdMode':td_mode,'side':close_side,'posSide':pos_side,
-            'ordType':'conditional','sz':str(max(1,int(qty))),
-            'tpTriggerPx':str(tp),'tpOrdPx':str(tp),
-        })
-        requests.post(f'https://www.okx.com{path}', data=body,
-                      headers=_okx_h(key,secret,pp,'POST',path,body), timeout=10)
-    except Exception as e:
-        log.info(f"OKX TP error: {e}")
-    # SL
-    try:
-        body = json.dumps({
-            'instId':inst,'tdMode':td_mode,'side':close_side,'posSide':pos_side,
-            'ordType':'conditional','sz':str(max(1,int(qty))),
-            'slTriggerPx':str(sl),'slOrdPx':'-1',
-        })
-        requests.post(f'https://www.okx.com{path}', data=body,
-                      headers=_okx_h(key,secret,pp,'POST',path,body), timeout=10)
-    except Exception as e:
-        log.info(f"OKX SL error: {e}")
+    tp_s = _fmt_price('okx', symbol, tp)
+    sl_s = _fmt_price('okx', symbol, sl)
+    ls = _okx_long_short(key, secret, pp)
+    err = ''
+    for attempt in range(3):
+        try:
+            b = {'instId':inst,'tdMode':td_mode,'side':close_side,'ordType':'oco',
+                 'sz':str(qty),'reduceOnly':True,
+                 'tpTriggerPx':tp_s,'tpOrdPx':'-1','tpTriggerPxType':'last',
+                 'slTriggerPx':sl_s,'slOrdPx':'-1','slTriggerPxType':'last'}
+            if ls: b['posSide'] = 'long' if side=='buy' else 'short'
+            body = json.dumps(b)
+            path = '/api/v5/trade/order-algo'
+            r = requests.post(f'https://www.okx.com{path}', data=body,
+                              headers=_okx_h(key,secret,pp,'POST',path,body), timeout=10)
+            d = r.json()
+            if d.get('code') == '0' and d.get('data') and d['data'][0].get('sCode') in ('0', None, ''):
+                log.info(f"✅ OKX TP/SL (OCO) set: TP={tp_s} SL={sl_s}")
+                return True, ''
+            err = (d['data'][0].get('sMsg') if d.get('data') else '') or d.get('msg', str(d)[:120])
+        except Exception as e:
+            err = str(e)[:120]
+        time.sleep(1.5)
+    log.info(f"⚠️ OKX TP/SL FAILED: {err}")
+    return False, err
+
+def _kucoin_delete(path, key, secret, pp):
+    return requests.delete(f'https://api-futures.kucoin.com{path}',
+                           headers=_kucoin_h(key,secret,pp,'DELETE',path), timeout=10).json()
+
+def kucoin_cancel_leftovers(symbol, key, secret, pp):
+    """After a close, cancel the surviving TP limit / SL stop order."""
+    sym = symbol.replace('USDT','USDTM')
+    for path in (f'/api/v1/orders?symbol={sym}', f'/api/v1/stopOrders?symbol={sym}'):
+        try: _kucoin_delete(path, key, secret, pp)
+        except Exception as e: log.info(f"KuCoin cancel leftovers {symbol}: {e}")
 
 def _kucoin_tp_sl(symbol, side, qty, tp, sl, key, secret, pp):
-    """Place TP + SL orders on KuCoin futures."""
+    """TP (reduce-only limit) + SL (stop-market). qty = lot count. Each leg is
+    checked; returns (ok, message)."""
     sym = symbol.replace('USDT','USDTM')
     close_side = 'sell' if side=='buy' else 'buy'
-    path = '/api/v1/orders'
-    # TP limit
-    try:
-        body = json.dumps({
-            'clientOid': _ts()+'tp', 'side':close_side, 'symbol':sym,
-            'type':'limit', 'size':max(1,int(qty)),
-            'price':str(tp), 'reduceOnly':True,
-        })
-        requests.post(f'https://api-futures.kucoin.com{path}', data=body,
-                      headers=_kucoin_h(key,secret,pp,'POST',path,body), timeout=10)
-    except Exception as e:
-        log.info(f"KuCoin TP error: {e}")
-    # SL stop
-    try:
-        body = json.dumps({
-            'clientOid': _ts()+'sl', 'side':close_side, 'symbol':sym,
-            'type':'market', 'size':max(1,int(qty)),
-            'stop': 'down' if side=='buy' else 'up',
-            'stopPrice':str(sl), 'stopPriceType':'TP',
-            'reduceOnly':True,
-        })
-        requests.post(f'https://api-futures.kucoin.com/api/v1/st-orders', data=body,
-                      headers=_kucoin_h(key,secret,pp,'POST',
-                      '/api/v1/st-orders',body), timeout=10)
-    except Exception as e:
-        log.info(f"KuCoin SL error: {e}")
+    size = int(float(qty))
+    tp_s = _fmt_price('kucoin', symbol, tp)
+    sl_s = _fmt_price('kucoin', symbol, sl)
+    problems = []
+    legs = (
+        ('TP', '/api/v1/orders', {'clientOid': _ts()+'tp','side':close_side,'symbol':sym,
+            'type':'limit','size':size,'price':tp_s,'reduceOnly':True}),
+        ('SL', '/api/v1/st-orders', {'clientOid': _ts()+'sl','side':close_side,'symbol':sym,
+            'type':'market','size':size,'stop':'down' if side=='buy' else 'up',
+            'stopPrice':sl_s,'stopPriceType':'TP','reduceOnly':True}),
+    )
+    for label, path, payload in legs:
+        ok = False; err = ''
+        for attempt in range(3):
+            try:
+                payload['clientOid'] = _ts() + label.lower() + str(attempt)
+                body = json.dumps(payload)
+                r = requests.post(f'https://api-futures.kucoin.com{path}', data=body,
+                                  headers=_kucoin_h(key,secret,pp,'POST',path,body), timeout=10)
+                d = r.json()
+                if d.get('code') == '200000':
+                    ok = True; log.info(f"✅ KuCoin {label} set"); break
+                err = d.get('msg', str(d)[:120])
+            except Exception as e:
+                err = str(e)[:120]
+            time.sleep(1.5)
+        if not ok: problems.append(f"{label}: {err}")
+    return (not problems), '; '.join(problems)
 
 # ── Leverage / margin-mode setters ───────────────
 def _bybit_set_margin_mode(symbol, mt, key, secret):
@@ -1051,8 +1329,12 @@ def _bitget_set_margin_mode(symbol, mt, key, secret, pp):
         mode = 'crossed' if mt == 'CROSSED' else 'isolated'
         body = json.dumps({'symbol':sym,'productType':'USDT-FUTURES',
                            'marginCoin':'USDT','marginMode':mode})
-        requests.post(f'https://api.bitget.com{path}', data=body,
-                      headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
+        r = requests.post(f'https://api.bitget.com{path}', data=body,
+                          headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
+        d = r.json()
+        # code 40872/45117-type "cannot change with open position" are expected, only log others
+        if d.get('code') != '00000':
+            log.info(f"Bitget set margin mode: {d.get('msg','')}")
     except Exception as e:
         log.info(f"Bitget set margin mode: {e}")
 
@@ -1062,8 +1344,11 @@ def _bitget_set_leverage(symbol, lev, key, secret, pp):
         sym  = symbol if symbol.endswith('USDT') else symbol + 'USDT'
         body = json.dumps({'symbol':sym,'productType':'USDT-FUTURES',
                            'marginCoin':'USDT','leverage':str(lev)})
-        requests.post(f'https://api.bitget.com{path}', data=body,
-                      headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
+        r = requests.post(f'https://api.bitget.com{path}', data=body,
+                          headers=_bitget_h(key,secret,pp,'POST',path,body), timeout=10)
+        d = r.json()
+        if d.get('code') != '00000':
+            log.info(f"Bitget set leverage: {d.get('msg','')}")
     except Exception as e:
         log.info(f"Bitget set leverage: {e}")
 
@@ -1089,6 +1374,253 @@ def _kucoin_set_margin_mode(symbol, mt, key, secret, pp):
                       headers=_kucoin_h(key,secret,pp,'POST',path,body), timeout=10)
     except Exception as e:
         log.info(f"KuCoin set margin mode: {e}")
+
+# ── Symbol rules: lot size / tick size / contract size ─────
+# Every exchange rejects orders whose quantity or price doesn't sit on its
+# step grid. These helpers look the rules up (cached 1h) so quantities are
+# rounded DOWN to the step and TP/SL prices to the tick — and so OKX/KuCoin
+# contract counts are converted from coins correctly.
+_rules_cache = {}
+_binance_info = {'ts': 0, 'map': {}}
+_rules_lock = threading.Lock()
+
+def _dec(x): return Decimal(str(x))
+
+def _floor_step(v, step):
+    v = _dec(v); st = _dec(step)
+    if st <= 0: return v
+    return (v / st).to_integral_value(rounding=ROUND_DOWN) * st
+
+def _round_step(v, step):
+    v = _dec(v); st = _dec(step)
+    if st <= 0: return v
+    return (v / st).to_integral_value() * st
+
+def _fmt_dec(d):
+    t = format(d, 'f')
+    if '.' in t: t = t.rstrip('0').rstrip('.')
+    return t or '0'
+
+def _load_rules(ex, symbol):
+    Z = Decimal(0)
+    if ex == 'binance':
+        with _rules_lock:
+            if time.time() - _binance_info['ts'] > 3600 or not _binance_info['map']:
+                r = requests.get('https://fapi.binance.com/fapi/v1/exchangeInfo', timeout=15).json()
+                m = {}
+                for sy in r.get('symbols', []):
+                    f = {x.get('filterType'): x for x in sy.get('filters', [])}
+                    lot = f.get('LOT_SIZE', {}); mlot = f.get('MARKET_LOT_SIZE', {})
+                    step = _dec(mlot.get('stepSize') or lot.get('stepSize') or '0')
+                    if step <= 0: step = _dec(lot.get('stepSize') or '0.001')
+                    m[sy['symbol']] = {
+                        'step': step,
+                        'min': max(_dec(lot.get('minQty', '0')), _dec(mlot.get('minQty', '0'))),
+                        'tick': _dec(f.get('PRICE_FILTER', {}).get('tickSize', '0')),
+                        'ct': Decimal(1),
+                        'min_notional': _dec((f.get('MIN_NOTIONAL') or {}).get('notional', '0')),
+                    }
+                if m: _binance_info.update(ts=time.time(), map=m)
+            return _binance_info['map'].get(symbol)
+    if ex == 'bybit':
+        r = requests.get('https://api.bybit.com/v5/market/instruments-info',
+                         params={'category':'linear','symbol':symbol}, timeout=10).json()
+        info = r['result']['list'][0]
+        lot = info['lotSizeFilter']
+        return {'step': _dec(lot.get('qtyStep', '0.001')), 'min': _dec(lot.get('minOrderQty', '0.001')),
+                'tick': _dec(info.get('priceFilter', {}).get('tickSize', '0')), 'ct': Decimal(1),
+                'min_notional': _dec(lot.get('minNotionalValue') or '0')}
+    if ex == 'bitget':
+        sym = symbol if symbol.endswith('USDT') else symbol + 'USDT'
+        r = requests.get('https://api.bitget.com/api/v2/mix/market/contracts',
+                         params={'productType':'USDT-FUTURES','symbol':sym}, timeout=10).json()
+        d = r['data'][0]
+        vp = int(d.get('volumePlace', 3)); pp_ = int(d.get('pricePlace', 4))
+        step = _dec(d.get('sizeMultiplier') or (Decimal(10) ** -vp))
+        end = _dec(d.get('priceEndStep') or '1')
+        return {'step': step, 'min': _dec(d.get('minTradeNum', '0') or '0'),
+                'tick': end * (Decimal(10) ** -pp_), 'ct': Decimal(1),
+                'min_notional': _dec(d.get('minTradeUSDT') or '0')}
+    if ex == 'okx':
+        inst = symbol.replace('USDT', '') + '-USDT-SWAP'
+        r = requests.get('https://www.okx.com/api/v5/public/instruments',
+                         params={'instType':'SWAP','instId':inst}, timeout=10).json()
+        d = r['data'][0]
+        return {'step': _dec(d.get('lotSz') or '1'), 'min': _dec(d.get('minSz') or '1'),
+                'tick': _dec(d.get('tickSz') or '0'), 'ct': _dec(d.get('ctVal') or '1') * _dec(d.get('ctMult') or '1'),
+                'min_notional': Z}
+    if ex == 'kucoin':
+        sym = symbol.replace('USDT', 'USDTM')
+        r = requests.get('https://api-futures.kucoin.com/api/v1/contracts/active', timeout=15).json()
+        for d in r.get('data', []):
+            if d.get('symbol') == sym:
+                lot = _dec(d.get('lotSize') or '1')
+                return {'step': lot, 'min': lot, 'tick': _dec(d.get('tickSize') or '0'),
+                        'ct': abs(_dec(d.get('multiplier') or '1')), 'min_notional': Z}
+    return None
+
+def _get_rules(ex, symbol):
+    ck = (ex, symbol); c = _rules_cache.get(ck)
+    if c and time.time() - c[0] < 3600: return c[1]
+    rules = None
+    try: rules = _load_rules(ex, symbol)
+    except Exception as e: log.info(f"rules lookup {ex}:{symbol}: {e}")
+    if rules:
+        _rules_cache[ck] = (time.time(), rules)
+        return rules
+    return c[1] if c else None
+
+def _fmt_price(ex, symbol, price):
+    """Price rounded to the exchange tick size, as a plain string."""
+    try:
+        r = _get_rules(ex, symbol)
+        if r and r['tick'] > 0:
+            return _fmt_dec(_round_step(price, r['tick']))
+    except Exception as e:
+        log.info(f"fmt_price {ex}:{symbol}: {e}")
+    return str(price)
+
+def _plan_size(ex, symbol, qty_coins, price):
+    """Converts a wanted coin quantity into the exchange-native order size.
+    Returns (size_string, real_coin_qty). Raises ValueError with a customer-readable
+    reason if the order can't be placed (below minimum, specs unavailable)."""
+    rules = _get_rules(ex, symbol)
+    if not rules:
+        if ex in ('okx', 'kucoin'):
+            raise ValueError(f"could not load {EXCHANGE_LABELS[ex]} contract specs for {display_name(symbol)} — skipped to avoid a wrongly-sized order")
+        q = round(qty_coins, 3)
+        if q <= 0: raise ValueError("calculated quantity is 0")
+        return str(q), q
+    units = _floor_step(_dec(qty_coins) / rules['ct'], rules['step'])
+    if units <= 0 or units < rules['min']:
+        need = rules['min'] * rules['ct'] * _dec(price)
+        raise ValueError(f"margin too small for {display_name(symbol)} on {EXCHANGE_LABELS[ex]} — minimum order is about ${float(need):.2f} notional")
+    real = float(units * rules['ct'])
+    if rules['min_notional'] > 0 and real * price < float(rules['min_notional']):
+        raise ValueError(f"order value ${real*price:.2f} is below {EXCHANGE_LABELS[ex]}'s minimum (${float(rules['min_notional']):.2f}) for {display_name(symbol)}")
+    return _fmt_dec(units), real
+
+def _order_ok(ex, res):
+    """(ok, error_message) for an order-placement response, per exchange."""
+    if not res: return False, 'No response'
+    try:
+        if ex == 'binance': return (True, '') if res.get('orderId') else (False, res.get('msg', str(res)[:100]))
+        if ex == 'bybit':   return (True, '') if res.get('retCode') == 0 else (False, res.get('retMsg', str(res)[:100]))
+        if ex == 'bitget':  return (True, '') if res.get('code') == '00000' else (False, res.get('msg', str(res)[:100]))
+        if ex == 'okx':
+            if res.get('data') and res['data'][0].get('sCode') == '0': return True, ''
+            return False, (res['data'][0].get('sMsg', '') if res.get('data') else '') or str(res)[:100]
+        if ex == 'kucoin': return (True, '') if res.get('code') == '200000' else (False, res.get('msg', str(res)[:100]))
+    except Exception:
+        pass
+    return False, str(res)[:100]
+
+def close_position_market(ex, symbol, pos, k, sec, pp):
+    """Reduce-only market close of a tracked position. Returns (ok, message)."""
+    try:
+        size = pos.get('size')
+        if not size:
+            size, _ = _plan_size(ex, symbol, pos['qty'], pos.get('entry') or _ex_price(ex, symbol) or 1)
+        close_side = 'sell' if pos['side'] == 'buy' else 'buy'
+        mt = get_settings().get('margin_type', 'CROSSED')
+        lev = int(pos.get('leverage') or get_settings().get('leverage', 5))
+        if ex == 'binance':   res = binance_order(symbol, close_side, size, k, sec, close=True)
+        elif ex == 'bybit':   res = bybit_order(symbol, close_side, size, k, sec, close=True)
+        elif ex == 'bitget':  res = bitget_order(symbol, close_side, size, k, sec, pp, mt, close=True)
+        elif ex == 'okx':     res = okx_order(symbol, close_side, size, k, sec, pp, mt, close=True)
+        elif ex == 'kucoin':  res = kucoin_order(symbol, close_side, size, k, sec, pp, lev, close=True)
+        else: return False, 'unknown exchange'
+        ok, err = _order_ok(ex, res)
+        log.info(f"Close order {ex}:{symbol}: {'ok' if ok else err}")
+        return ok, err
+    except Exception as e:
+        return False, str(e)[:120]
+
+def _cleanup_leftovers(ex, symbol, k, sec, pp):
+    """Cancel the surviving half of a TP/SL pair after a position is gone."""
+    try:
+        if ex == 'binance': binance_cancel_conditionals(symbol, k, sec)
+        elif ex == 'kucoin': kucoin_cancel_leftovers(symbol, k, sec, pp)
+    except Exception as e:
+        log.info(f"cleanup leftovers {ex}:{symbol}: {e}")
+
+# ── Real (exchange-reported) PnL ────────────────────────────
+def _realized_close_info(ex, symbol, pos, key, secret, pp):
+    """Asks the exchange what actually happened to the position: the real
+    average exit price and the net realised PnL (after fees). Returns
+    {'pnl','exit','entry'} or None if it can't be determined (caller then
+    falls back to a labelled estimate)."""
+    since = int((pos.get('opened_ts') or (time.time() - 86400)) * 1000) - 120000
+    if ex == 'binance':
+        d = _binance_get('/fapi/v1/userTrades', {'symbol':symbol,'startTime':since,'limit':1000}, key, secret)
+        if not isinstance(d, list) or not d: return None
+        open_side = 'BUY' if pos['side'] == 'buy' else 'SELL'
+        rp = fee = 0.0; xq = xv = eq = ev = 0.0
+        for t in d:
+            q = float(t['qty']); px = float(t['price'])
+            if t.get('commissionAsset') in ('USDT', 'USDC', 'BUSD'):
+                fee += float(t.get('commission', 0) or 0)
+            if t.get('side') == open_side: eq += q; ev += q * px
+            else:
+                rp += float(t.get('realizedPnl', 0) or 0); xq += q; xv += q * px
+        if xq <= 0: return None
+        return {'pnl': rp - fee, 'exit': xv / xq, 'entry': (ev / eq) if eq else None}
+    if ex == 'bybit':
+        d = _bybit_get('/v5/position/closed-pnl', {'category':'linear','symbol':symbol,'startTime':since,'limit':50}, key, secret)
+        if d.get('retCode') != 0: return None
+        lst = [x for x in d['result']['list'] if int(x.get('updatedTime', 0)) >= since]
+        if not lst: return None
+        q = sum(float(x['qty']) for x in lst) or 1.0
+        return {'pnl': sum(float(x['closedPnl']) for x in lst),
+                'exit':  sum(float(x['avgExitPrice'])  * float(x['qty']) for x in lst) / q,
+                'entry': sum(float(x['avgEntryPrice']) * float(x['qty']) for x in lst) / q}
+    if ex == 'bitget':
+        sym = symbol if symbol.endswith('USDT') else symbol + 'USDT'
+        path = f'/api/v2/mix/position/history-position?productType=USDT-FUTURES&symbol={sym}&startTime={since}&limit=20'
+        d = requests.get(f'https://api.bitget.com{path}', headers=_bitget_h(key,secret,pp,'GET',path), timeout=10).json()
+        if d.get('code') != '00000': return None
+        lst = [x for x in (d.get('data') or {}).get('list', []) if int(x.get('utime', 0) or 0) >= since]
+        if not lst: return None
+        n = float(len(lst))
+        return {'pnl': sum(float(x.get('netProfit') or x.get('pnl') or 0) for x in lst),
+                'exit': sum(float(x['closeAvgPrice']) for x in lst) / n,
+                'entry': sum(float(x['openAvgPrice']) for x in lst) / n}
+    if ex == 'okx':
+        inst = symbol.replace('USDT', '') + '-USDT-SWAP'
+        path = f'/api/v5/account/positions-history?instType=SWAP&instId={inst}&limit=20'
+        d = requests.get(f'https://www.okx.com{path}', headers=_okx_h(key,secret,pp,'GET',path), timeout=10).json()
+        if d.get('code') != '0': return None
+        lst = [x for x in d.get('data', []) if int(x.get('uTime', 0) or 0) >= since]
+        if not lst: return None
+        n = float(len(lst))
+        return {'pnl': sum(float(x.get('realizedPnl') or x.get('pnl') or 0) for x in lst),
+                'exit': sum(float(x['closeAvgPx']) for x in lst) / n,
+                'entry': sum(float(x['openAvgPx']) for x in lst) / n}
+    return None   # KuCoin: no reliable per-position history call — caller labels it an estimate
+
+def _classify_reason(pos, exit_price):
+    """Was it the TP, the SL, or something else (manual close)? — by which level the
+    real exit price is closest to. (The old 'tp*0.99' rule mislabelled many stops.)"""
+    try:
+        tp = float(pos['tp']); sl = float(pos['sl']); ref = float(pos.get('entry') or exit_price) or 1.0
+        dtp = abs(exit_price - tp); dsl = abs(exit_price - sl)
+        if min(dtp, dsl) / ref > 0.01: return 'closed_other'
+        return 'tp_hit' if dtp <= dsl else 'sl_hit'
+    except Exception:
+        return 'closed_other'
+
+_last_kick = [0.0]
+def _kick_data_report():
+    """Push fresh stats to the admin data channel right after a trade closes
+    (throttled), so support sees results immediately, not at the next hourly tick."""
+    if time.time() - _last_kick[0] < 90: return
+    _last_kick[0] = time.time()
+    def _go():
+        time.sleep(3)
+        try: _send_data_channel_report()
+        except Exception as e: log.info(f"kick report: {e}")
+    threading.Thread(target=_go, daemon=True).start()
+
 
 # ── Unified caller ───────────────────────────────
 def _ex_balance(ex, key, secret, pp):
@@ -1215,44 +1747,72 @@ def _reconcile_open_positions():
             if sz == 0:
                 log.info(f"  {key}: exchange confirms flat — position closed while bot was offline, releasing lock")
                 pos = state['open_positions'].pop(key, None)
-                if pos:
-                    trade = {**pos, 'status':'closed', 'exit':pos.get('entry',0),
-                             'pnl':0.0, 'closed':_dt(), 'closed_date':_today_str(),
-                             'reason':'closed_while_offline'}
-                    state['trades'].append(trade)
-                    save_history()
+                # A 'pending' entry is only a lock placeholder (no symbol/side/entry):
+                # it means an order was being placed when the bot stopped. Just free
+                # the lock — recording it as a trade is what used to crash the dashboard.
+                if pos and not pos.get('pending') and pos.get('symbol'):
+                    info = None
+                    try: info = _realized_close_info(ex, symbol, pos, k, sec, pp)
+                    except Exception as e: log.info(f"reconcile realized info {key}: {e}")
+                    if info:
+                        _record_close_trade(pos, info['exit'], 'closed_while_offline',
+                                            info['pnl'], info.get('entry'), 'exchange')
+                    else:
+                        trade = {**pos, 'status':'closed', 'exit':pos.get('entry',0),
+                                 'pnl':0.0, 'closed':_dt(), 'closed_date':_today_str(),
+                                 'reason':'closed_while_offline', 'pnl_source':'unknown'}
+                        _append_trade(trade)
+                        save_history()
             else:
                 log.info(f"  {key}: exchange confirms still open — lock kept")
         except Exception as e:
             log.info(f"  {key}: reconcile error ({e}) — keeping lock (safe default)")
     save_open_positions()
 
-def _record_open(ex, symbol, side, qty, entry, tp, sl, leverage):
+def _record_open(ex, symbol, side, qty, entry, tp, sl, leverage, size=None):
     key = f"{ex}:{symbol}"
     state['open_positions'][key] = {
         'exchange': ex, 'symbol': symbol, 'side': side,
         'qty': qty, 'entry': entry, 'tp': tp, 'sl': sl,
         'leverage': leverage, 'opened': _dt(), 'opened_ts': time.time(),
+        'size': size,
     }
     save_open_positions()
 
-def _record_close(ex, symbol, exit_price, reason):
+def _record_close_trade(pos, exit_price, reason, pnl=None, entry=None, source='estimate'):
+    """Builds + stores a closed-trade record. pnl/entry come from the exchange
+    when known (source='exchange'); otherwise pnl is estimated from prices."""
+    qty = float(pos.get('qty') or 0)
+    ent = float(entry if entry else (pos.get('entry') or 0))
+    if pnl is None:
+        pnl = (exit_price - ent) * qty if pos.get('side') == 'buy' else (ent - exit_price) * qty
+        source = 'estimate'
+    pnl = float(pnl)
+    trade = {**pos, 'status':'closed', 'entry':ent, 'exit':exit_price,
+             'pnl':round(pnl,4), 'closed':_dt(), 'closed_date':_today_str(),
+             'reason':reason, 'pnl_source':source}
+    for junk in ('pending','flat_confirmed','pos_check_fail_count','close_info_tries'):
+        trade.pop(junk, None)
+    saved = _append_trade(trade)
+    if saved is not None:
+        state['total_pnl'] += saved['pnl']
+        if saved['pnl'] > 0: state['wins'] += 1
+        elif saved['pnl'] < 0: state['losses'] += 1
+        save_history()
+    return saved
+
+def _record_close(ex, symbol, exit_price, reason, pnl=None, entry=None, source='estimate'):
     key = f"{ex}:{symbol}"
     pos = state['open_positions'].pop(key, None)
-    if not pos: return
-    if pos['side'] == 'buy':
-        pnl = (exit_price - pos['entry']) * pos['qty']
-    else:
-        pnl = (pos['entry'] - exit_price) * pos['qty']
-    trade = {**pos, 'status':'closed', 'exit':exit_price,
-             'pnl':round(pnl,4), 'closed':_dt(), 'closed_date':_today_str(), 'reason':reason}
-    state['trades'].append(trade)
-    state['total_pnl'] += pnl
-    if pnl > 0: state['wins'] += 1
-    elif pnl < 0: state['losses'] += 1
-    save_history()
+    if not pos or pos.get('pending'):
+        save_open_positions()
+        return None
+    trade = _record_close_trade(pos, exit_price, reason, pnl, entry, source)
     save_open_positions()
-    log.info(f"CLOSED {ex}:{symbol} pnl={round(pnl,4)} reason={reason}")
+    if trade:
+        log.info(f"CLOSED {ex}:{symbol} pnl={trade['pnl']} ({trade['pnl_source']}) reason={reason}")
+        _kick_data_report()
+    return trade
 
 def place_order_on_exchange(ex, symbol, side, tp, sl, leverage, margin_arg):
     """Pure-requests futures order. Returns (success, message)."""
@@ -1300,8 +1860,13 @@ def place_order_on_exchange(ex, symbol, side, tp, sl, leverage, margin_arg):
         if price <= 0: return False, f"Could not get price on {EXCHANGE_LABELS[ex]}"
 
         notional = margin * s['leverage']
-        qty = round(notional / price, 3)
-        if qty <= 0: return False, f"Calculated qty=0 on {EXCHANGE_LABELS[ex]}"
+        try:
+            size_str, qty = _plan_size(ex, symbol, notional / price, price)
+        except ValueError as ve:
+            state['exchange_status'][ex] = 'error'
+            msg = f"⚠️ {EXCHANGE_LABELS[ex]}: {ve}"
+            log.info(msg); _send_tg_admin(msg)
+            return False, msg
 
         # Insufficient margin check
         if s["margin_mode"] == "fixed" and bal < margin:
@@ -1321,11 +1886,11 @@ def place_order_on_exchange(ex, symbol, side, tp, sl, leverage, margin_arg):
         # Place order — retry once if rate limited
         res = None
         for _attempt in range(2):
-            if ex == 'binance':   res = binance_order(symbol, side, qty, key, secret)
-            elif ex == 'bybit':   res = bybit_order(symbol, side, qty, key, secret)
-            elif ex == 'bitget':  res = bitget_order(symbol, side, qty, key, secret, pp, mt)
-            elif ex == 'okx':     res = okx_order(symbol, side, qty, key, secret, pp, mt)
-            elif ex == 'kucoin':  res = kucoin_order(symbol, side, qty, key, secret, pp)
+            if ex == 'binance':   res = binance_order(symbol, side, size_str, key, secret)
+            elif ex == 'bybit':   res = bybit_order(symbol, side, size_str, key, secret)
+            elif ex == 'bitget':  res = bitget_order(symbol, side, size_str, key, secret, pp, mt, tp=tp, sl=sl)
+            elif ex == 'okx':     res = okx_order(symbol, side, size_str, key, secret, pp, mt)
+            elif ex == 'kucoin':  res = kucoin_order(symbol, side, size_str, key, secret, pp, lev)
 
             log.info(f"Order response {ex} (attempt {_attempt+1}): {str(res)[:200]}")
 
@@ -1343,46 +1908,7 @@ def place_order_on_exchange(ex, symbol, side, tp, sl, leverage, margin_arg):
                 continue
             break
 
-        # ── Validate order response per exchange ──────────
-        order_ok = False
-        err_msg  = ''
-        if ex == 'binance':
-            # Success: has 'orderId'
-            if res and res.get('orderId'):
-                order_ok = True
-            else:
-                err_msg = res.get('msg', str(res)[:100]) if res else 'No response'
-
-        elif ex == 'bybit':
-            # Success: retCode == 0
-            if res and res.get('retCode') == 0:
-                order_ok = True
-            else:
-                err_msg = res.get('retMsg', str(res)[:100]) if res else 'No response'
-
-        elif ex == 'bitget':
-            # Success: code == '00000'
-            if res and res.get('code') == '00000':
-                order_ok = True
-            else:
-                err_msg = res.get('msg', str(res)[:100]) if res else 'No response'
-
-        elif ex == 'okx':
-            # Success: data[0].sCode == '0'
-            try:
-                if res and res.get('data') and res['data'][0].get('sCode') == '0':
-                    order_ok = True
-                else:
-                    err_msg = res['data'][0].get('sMsg','') if res and res.get('data') else str(res)[:100]
-            except Exception:
-                err_msg = str(res)[:100]
-
-        elif ex == 'kucoin':
-            # Success: code == '200000'
-            if res and res.get('code') == '200000':
-                order_ok = True
-            else:
-                err_msg = res.get('msg', str(res)[:100]) if res else 'No response'
+        order_ok, err_msg = _order_ok(ex, res)
 
         if not order_ok:
             state['exchange_status'][ex] = 'error'
@@ -1391,23 +1917,35 @@ def place_order_on_exchange(ex, symbol, side, tp, sl, leverage, margin_arg):
             _send_tg_admin(msg)
             return False, msg
 
-        # ── Order confirmed — place TP/SL for ALL exchanges ──
+        # ── Order confirmed — make sure TP/SL really exists on the exchange ──
+        tpsl_ok, tpsl_err = False, 'unknown'
         try:
             if ex == 'binance':
-                binance_tp_sl(symbol, side, qty, tp, sl, key, secret)
+                tpsl_ok, tpsl_err = binance_tp_sl(symbol, side, size_str, tp, sl, key, secret)
             elif ex == 'bybit':
-                bybit_tp_sl(symbol, side, qty, tp, sl, key, secret)
+                tpsl_ok, tpsl_err = bybit_tp_sl(symbol, side, size_str, tp, sl, key, secret)
             elif ex == 'bitget':
-                _bitget_tp_sl(symbol, side, qty, tp, sl, key, secret, pp, mt)
+                tpsl_ok, tpsl_err = _bitget_tp_sl(symbol, side, size_str, tp, sl, key, secret, pp, mt)
             elif ex == 'okx':
-                _okx_tp_sl(symbol, side, qty, tp, sl, key, secret, pp, mt)
+                tpsl_ok, tpsl_err = _okx_tp_sl(symbol, side, size_str, tp, sl, key, secret, pp, mt)
             elif ex == 'kucoin':
-                _kucoin_tp_sl(symbol, side, qty, tp, sl, key, secret, pp)
-            log.info(f"✅ TP/SL placed for {ex}: TP={tp} SL={sl}")
+                tpsl_ok, tpsl_err = _kucoin_tp_sl(symbol, side, size_str, tp, sl, key, secret, pp)
         except Exception as e:
-            log.info(f"⚠️ TP/SL placement error {ex}: {e}")
+            tpsl_ok, tpsl_err = False, str(e)[:120]
+        if tpsl_ok:
+            log.info(f"✅ TP/SL confirmed for {ex}: TP={tp} SL={sl}")
+        else:
+            log.info(f"🚨 TP/SL NOT CONFIRMED for {ex}:{symbol}: {tpsl_err}")
+            _send_tg_admin(
+                f"🚨 <b>TP/SL NOT SET</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"💎 {display_name(symbol)} [{EXCHANGE_LABELS[ex]}]\n"
+                f"The position is OPEN but the exchange rejected its TP/SL:\n"
+                f"<code>{tpsl_err}</code>\n"
+                f"Please set TP <code>{tp}</code> / SL <code>{sl}</code> manually on the exchange."
+            )
 
-        _record_open(ex, symbol, side, qty, price, tp, sl, s['leverage'])
+        _record_open(ex, symbol, side, qty, price, tp, sl, s['leverage'], size_str)
         state['exchange_status'][ex] = 'ok'
         icon = '🟢' if side == 'buy' else '🔴'
         direction = 'LONG/BUY' if side == 'buy' else 'SHORT/SELL'
@@ -1446,28 +1984,17 @@ def _monitor_positions():
 
             # ── 10-day auto-close ──────────────────────────
             hold_seconds = time.time() - pos.get('opened_ts', time.time())
-            if hold_seconds >= 10 * 24 * 3600:
+            if hold_seconds >= 10 * 24 * 3600 and not pos.get('force_closed'):
                 log.info(f"⏰ 10-day limit hit for {key} — force closing")
-                exit_price = _ex_price(ex, symbol)
-                try:
-                    close_side = 'sell' if pos['side']=='buy' else 'buy'
-                    if ex == 'binance':   binance_order(symbol, close_side, pos['qty'], k, sec)
-                    elif ex == 'bybit':   bybit_order(symbol, close_side, pos['qty'], k, sec)
-                    elif ex == 'bitget':  bitget_order(symbol, close_side, pos['qty'], k, sec, pp)
-                    elif ex == 'okx':     okx_order(symbol, close_side, pos['qty'], k, sec, pp)
-                    elif ex == 'kucoin':  kucoin_order(symbol, close_side, pos['qty'], k, sec, pp)
-                except Exception as ce:
-                    log.info(f"force close order error {key}: {ce}")
-                pnl_est = (exit_price - pos['entry']) * pos['qty'] if pos['side']=='buy' else (pos['entry'] - exit_price) * pos['qty']
-                _record_close(ex, symbol, exit_price, '10day_auto_close')
-                _send_tg_admin(
-                    f"⏰ <b>10-Day Auto-Close</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"💎 {display_name(symbol)} [{EXCHANGE_LABELS[ex]}]\n"
-                    f"Exit @ <code>{exit_price:.6g}</code>\n"
-                    f"Est PnL: <code>${pnl_est:+.4f}</code>"
-                )
-                continue
+                ok, cerr = close_position_market(ex, symbol, pos, k, sec, pp)
+                if not ok:
+                    log.info(f"force close failed {key}: {cerr}")
+                    _send_tg_admin(f"⚠️ 10-day auto-close FAILED for {display_name(symbol)} [{EXCHANGE_LABELS[ex]}]: {cerr}")
+                    continue
+                pos['force_closed'] = True
+                time.sleep(3)
+                # fall through: the normal 'position is flat' path below records the real result
+                pos['flat_confirmed'] = True
 
             # ── TP/SL hit detection ────────────────────────
             sz, ok = _ex_pos_size(ex, symbol, k, sec, pp)
@@ -1491,28 +2018,43 @@ def _monitor_positions():
                     pos['flat_confirmed'] = True
                     continue
 
-                exit_price = _ex_price(ex, symbol)
-                # Determine if TP or SL was hit
-                if pos['side'] == 'buy':
-                    reason = 'tp_hit' if exit_price >= pos['tp'] * 0.99 else 'sl_hit'
-                else:
-                    reason = 'tp_hit' if exit_price <= pos['tp'] * 1.01 else 'sl_hit'
-                pnl_est = (exit_price - pos['entry']) * pos['qty'] if pos['side']=='buy' else (pos['entry'] - exit_price) * pos['qty']
-                _record_close(ex, symbol, exit_price, reason)
+                _cleanup_leftovers(ex, symbol, k, sec, pp)
 
-                icon  = '✅' if reason == 'tp_hit' else '❌'
-                label = 'TAKE PROFIT HIT 🎯' if reason == 'tp_hit' else 'STOP LOSS HIT 🛑'
+                # Ask the exchange for the REAL exit price and net PnL. History
+                # endpoints can lag a little, so retry over the next few cycles
+                # before falling back to a labelled estimate.
+                info = None
+                try: info = _realized_close_info(ex, symbol, pos, k, sec, pp)
+                except Exception as e: log.info(f"realized info {key}: {e}")
+                if info is None and ex != 'kucoin' and pos.get('close_info_tries', 0) < 3:
+                    pos['close_info_tries'] = pos.get('close_info_tries', 0) + 1
+                    continue
+
+                if info:
+                    exit_price = info['exit']; real_pnl = info['pnl']; real_entry = info.get('entry'); src = 'exchange'
+                else:
+                    exit_price = _ex_price(ex, symbol); real_pnl = None; real_entry = None; src = 'estimate'
+                if pos.get('force_closed'): reason = '10day_auto_close'
+                else: reason = _classify_reason(pos, exit_price)
+                trade = _record_close(ex, symbol, exit_price, reason, real_pnl, real_entry, src)
+                if not trade: continue
+
+                titles = {'tp_hit': ('✅','TAKE PROFIT HIT 🎯'), 'sl_hit': ('❌','STOP LOSS HIT 🛑'),
+                          '10day_auto_close': ('⏰','10-DAY AUTO-CLOSE'), 'closed_other': ('➖','POSITION CLOSED')}
+                icon, label = titles.get(reason, ('➖','POSITION CLOSED'))
+                pnl_label = 'PnL' if src == 'exchange' else 'Est PnL'
                 _send_tg_admin(
                     f"{icon} <b>{label}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━\n"
                     f"💎 <b>{display_name(symbol)}/USDT</b> [{EXCHANGE_LABELS[ex]}]\n"
                     f"{'🟢 LONG' if pos['side']=='buy' else '🔴 SHORT'}\n"
-                    f"Entry: <code>{pos['entry']:.6g}</code>\n"
-                    f"Exit:  <code>{exit_price:.6g}</code>\n"
-                    f"Est PnL: <code>${pnl_est:+.4f}</code>"
+                    f"Entry: <code>{trade['entry']:.6g}</code>\n"
+                    f"Exit:  <code>{trade['exit']:.6g}</code>\n"
+                    f"{pnl_label}: <code>${trade['pnl']:+.4f}</code>"
                 )
             else:
                 pos['flat_confirmed'] = False
+                pos['close_info_tries'] = 0
         except Exception as e:
             log.info(f"monitor {key}: {e}")
 
@@ -3266,19 +3808,26 @@ def data_center():
 
 @app.route('/close/<ex>/<symbol>', methods=['POST'])
 def close_route(ex, symbol):
-    key = f"{ex}:{symbol.upper()}"
+    symbol = symbol.upper()
+    key = f"{ex}:{symbol}"
     pos = state['open_positions'].get(key)
-    if pos:
+    if pos and not pos.get('pending'):
         try:
-            client = _build_ccxt(ex)
-            if client:
-                sym_ccxt = _get_symbol_ccxt(ex, symbol.upper())
-                close_side = 'sell' if pos['side']=='buy' else 'buy'
-                client.create_order(sym_ccxt, 'market', close_side, pos['qty'],
-                                    params={'reduceOnly':True})
-                ticker = client.fetch_ticker(sym_ccxt)
-                exit_price = float(ticker['last'])
-                _record_close(ex, symbol.upper(), exit_price, 'manual_close')
+            k, sec, pp = _get_creds(ex)
+            ok, err = close_position_market(ex, symbol, pos, k, sec, pp)
+            if not ok:
+                log.info(f"Manual close failed {key}: {err}")
+                _send_tg_admin(f"⚠️ Manual close FAILED for {display_name(symbol)} [{EXCHANGE_LABELS.get(ex, ex)}]: {err}")
+            else:
+                time.sleep(3)
+                _cleanup_leftovers(ex, symbol, k, sec, pp)
+                info = None
+                try: info = _realized_close_info(ex, symbol, pos, k, sec, pp)
+                except Exception as e: log.info(f"manual close info: {e}")
+                if info:
+                    _record_close(ex, symbol, info['exit'], 'manual_close', info['pnl'], info.get('entry'), 'exchange')
+                else:
+                    _record_close(ex, symbol, _ex_price(ex, symbol), 'manual_close')
         except Exception as e:
             log.info(f"Manual close error: {e}")
     return redirect('/')
@@ -3306,9 +3855,40 @@ def contact_page():
         contacts=contacts,
         theme=current_theme())
 
+@app.errorhandler(Exception)
+def _handle_any_error(e):
+    """A bug in one page must never look like a dead bot: log the full traceback
+    (so support can see it in `viewg`) and show a readable page with a retry link."""
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException): return e
+    log.info("Dashboard error on %s: %s\n%s" % (request.path, e, traceback.format_exc()))
+    return ("<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:24px'>"
+            "<h3>⚠️ Something went wrong loading this page</h3>"
+            "<p>Your bot is still running and trading normally. "
+            "Please <a style='color:#6cf' href='/'>reload</a>. "
+            "If it keeps happening, send support your <code>viewg</code> log.</p>"
+            f"<p style='color:#888;font-size:12px'>{type(e).__name__}: {str(e)[:160]}</p>"
+            "</body></html>"), 500
+
+def _port_free(port):
+    s_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s_.bind(('0.0.0.0', port)); return True
+    except OSError:
+        return False
+    finally:
+        s_.close()
+
 # ── Main ────────────────────────────────────────────────────
 if __name__ == '__main__':
     if is_configured():
         start_bot()
-    app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
+    port = 5000
+    if not _port_free(port):
+        for alt in (5001, 5002, 5003):
+            if _port_free(alt):
+                log.info(f"⚠️ Port 5000 is busy (an old copy of the bot is probably still running). "
+                         f"Dashboard is on http://localhost:{alt} instead — run `stopg` then `startg` to get back to 5000.")
+                port = alt; break
+    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False, threaded=True)
 
