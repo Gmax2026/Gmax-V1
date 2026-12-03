@@ -21,7 +21,7 @@ from pathlib import Path
 from collections import defaultdict
 from flask import Flask, render_template_string, request, redirect, jsonify
 
-BOT_VERSION  = "2026.09.29.1"   # bumped by Paqu on each release pushed to Gmax-V1 repo
+BOT_VERSION  = "2026.12.03.1"   # bumped by Paqu on each release pushed to Gmax-V1 repo
 BOT_DIR      = Path(__file__).parent
 CONFIG_PATH  = BOT_DIR / "config.json"
 HISTORY_PATH = BOT_DIR / "trade_history.json"
@@ -65,7 +65,7 @@ DEFAULT_SETTINGS = {
     'margin_percent': 2.0,
     'margin_mode'   : 'fixed',
     'leverage'      : 5,
-    'margin_type'   : 'CROSSED',
+    'margin_type'   : 'ISOLATED',
     'cooldown_min'  : 5,
     'theme'         : 'classic',
     'license_expiry': '',
@@ -1522,7 +1522,7 @@ def close_position_market(ex, symbol, pos, k, sec, pp):
         if not size:
             size, _ = _plan_size(ex, symbol, pos['qty'], pos.get('entry') or _ex_price(ex, symbol) or 1)
         close_side = 'sell' if pos['side'] == 'buy' else 'buy'
-        mt = get_settings().get('margin_type', 'CROSSED')
+        mt = get_settings().get('margin_type', 'ISOLATED')
         lev = int(pos.get('leverage') or get_settings().get('leverage', 5))
         if ex == 'binance':   res = binance_order(symbol, close_side, size, k, sec, close=True)
         elif ex == 'bybit':   res = bybit_order(symbol, close_side, size, k, sec, close=True)
@@ -3188,22 +3188,9 @@ a.back{display:block;text-align:center;color:var(--blue);margin-top:12px;font-si
   </div>
 </div>
 <label>Fixed margin per trade (USD)</label>
-<input type="number" step="0.5" name="margin_usd" value="{{s_margin_usd}}">
+<input type="number" step="0.01" min="0.01" name="margin_usd" value="{{s_margin_usd}}">
 <label>Margin as % of balance</label>
-<input type="number" step="0.1" name="margin_percent" value="{{s_margin_percent}}">
-
-<div class="sec">🛡 Margin Type</div>
-<div class="radio-row">
-  <div class="radio-opt">
-    <input type="radio" name="margin_type" id="mt_cross" value="CROSSED" {{'checked' if s_margin_type=='CROSSED'}}>
-    <label for="mt_cross">Cross</label>
-  </div>
-  <div class="radio-opt">
-    <input type="radio" name="margin_type" id="mt_iso" value="ISOLATED" {{'checked' if s_margin_type=='ISOLATED'}}>
-    <label for="mt_iso">Isolated</label>
-  </div>
-</div>
-<div class="warn2">⚠️ Isolated caps loss to position margin. Cross shares margin across all positions.</div>
+<input type="number" step="0.01" min="1.00" max="100.00" name="margin_percent" value="{{s_margin_percent}}">
 
 <div class="sec">🔒 Dev-Only Settings</div>
 <div class="locked-box">
@@ -3211,6 +3198,12 @@ a.back{display:block;text-align:center;color:var(--blue);margin-top:12px;font-si
   <div class="locked-val">{{s_leverage}}x</div>
   <div class="locked-note">🔒 This setting is only available for developers and cannot be changed here.<br>
   Strategy is backtested and optimised for {{s_leverage}}x leverage.</div>
+</div>
+<div class="locked-box">
+  <div class="locked-label">🛡 Margin Mode</div>
+  <div class="locked-val">Isolated Only</div>
+  <div class="locked-note">🔒 Margin mode is locked to Isolated and cannot be changed here.<br>
+  Isolated caps loss to position margin so one losing trade can't drain your whole balance.</div>
 </div>
 <div class="locked-box">
   <div class="locked-label">⏱ Coin Cooldown</div>
@@ -3685,12 +3678,18 @@ def settings_page():
 
         # Margin
         try:
-            data['margin_usd']     = float(request.form.get('margin_usd', 10.0))
-            data['margin_percent'] = float(request.form.get('margin_percent', 2.0))
+            margin_usd = float(request.form.get('margin_usd', 10.0))
+            data['margin_usd'] = round(max(margin_usd, 0.01), 2)
+
+            margin_percent = float(request.form.get('margin_percent', 2.0))
+            data['margin_percent'] = round(min(max(margin_percent, 1.0), 100.0), 2)
+
             data['margin_mode']    = request.form.get('margin_mode','fixed')
-            data['margin_type']    = request.form.get('margin_type','CROSSED')
             if data['margin_mode'] not in ('fixed','percent'): data['margin_mode']='fixed'
-            if data['margin_type'] not in ('CROSSED','ISOLATED'): data['margin_type']='CROSSED'
+            # margin_type is dev-locked to ISOLATED (see DEFAULT_SETTINGS) and is
+            # intentionally never read from request.form here, the same way
+            # 'leverage' is handled, so no POST body can change it.
+            data['margin_type'] = 'ISOLATED'
         except (ValueError, TypeError): pass
 
         save_config_data(data)
